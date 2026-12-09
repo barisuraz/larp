@@ -998,9 +998,6 @@ struct Queue {
     /// Upload bytes waiting.
     bytes: u64,
     arena: Option<Arena>,
-    /// Uploads into title texture objects' host copies (the video planes),
-    /// in event order, their bytes taken at the event ([`take_objects`]).
-    objects: Vec<ObjectUpload>,
 }
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
@@ -3329,7 +3326,7 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            OBJECT_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).push(ObjectUpload { host: host.clone(), buffer, copies });
             fed.push((resource, host));
         }
     });
@@ -3563,8 +3560,10 @@ fn fed_check(resource: crate::object::This) {
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
+static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
+
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+    std::mem::take(&mut *OBJECT_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// An upload a drain records.
