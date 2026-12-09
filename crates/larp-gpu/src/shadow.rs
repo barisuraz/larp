@@ -52,6 +52,102 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// Cached batch of host copies held by a single `heap_buffers` pass,
+/// avoiding thousands of per-frame `Arc<Shadow>` clones and `FastMap`/`FastSet`
+/// inserts across `HostList::deferred()` and `Host::submit` `Touch` tracking.
+pub(crate) struct HeldCopyBatch {
+    /// Owned copies kept alive until the last command list holding this batch resets.
+    _shadows: Box<[Arc<Shadow>]>,
+    /// Pointer keys (`Arc::as_ptr(shadow) as usize`) for O(1) `Touch` membership checks.
+    pub(crate) keys: crate::host::FastSet<usize>,
+    /// Subset of owned copies backed by a buffer object (`(object, from, asked, clamped)`).
+    uploaded: Box<[(Arc<crate::bufobj::Object>, u64, u64, u64)]>,
+    /// Total spanned byte length across all copies in this batch (for debug logging).
+    pub(crate) total_bytes: u64,
+    #[cfg(feature = "diagnostics")]
+    fed: Box<[(u64, u64)]>,
+    #[cfg(feature = "diagnostics")]
+    plain: Box<[(u64, u64)]>,
+    /// Any non-owned or unwatched spans that must still go through per-range `Shadow::refresh`.
+    pub(crate) non_owned: Box<[(Arc<Shadow>, u64, u64)]>,
+}
+
+impl HeldCopyBatch {
+    /// Builds a [`HeldCopyBatch`] from the `(shadow, from, to)` span snapshot.
+    pub(crate) fn from_spans(spans: &[(Arc<Shadow>, u64, u64)]) -> Arc<Self> {
+        let mut shadows = Vec::with_capacity(spans.len());
+        let mut keys = crate::host::FastSet::default();
+        keys.reserve(spans.len());
+        let mut uploaded = Vec::new();
+        let mut non_owned = Vec::new();
+        let mut total_bytes = 0u64;
+        #[cfg(feature = "diagnostics")]
+        let mut fed = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let mut plain = Vec::new();
+
+        for (shadow, from, to) in spans {
+            let asked = to - from;
+            total_bytes = total_bytes.saturating_add(asked);
+            if !shadow.owned || shadow.unwatched() {
+                non_owned.push((shadow.clone(), *from, *to));
+                continue;
+            }
+            let key = Arc::as_ptr(shadow) as usize;
+            if keys.insert(key) {
+                shadows.push(shadow.clone());
+            }
+            let clamped = asked.min((shadow.start + shadow.len).saturating_sub(*from));
+            if let Some(object) = &shadow.uploaded {
+                uploaded.push((object.clone(), *from, asked, clamped));
+            } else if shadow.fed {
+                #[cfg(feature = "diagnostics")]
+                fed.push((*from, clamped));
+            } else {
+                #[cfg(feature = "diagnostics")]
+                plain.push((*from, clamped));
+            }
+        }
+
+        Arc::new(Self {
+            _shadows: shadows.into_boxed_slice(),
+            keys,
+            uploaded: uploaded.into_boxed_slice(),
+            total_bytes,
+            #[cfg(feature = "diagnostics")]
+            fed: fed.into_boxed_slice(),
+            #[cfg(feature = "diagnostics")]
+            plain: plain.into_boxed_slice(),
+            non_owned: non_owned.into_boxed_slice(),
+        })
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.keys.len() + self.non_owned.len()
+    }
+
+    pub(crate) fn has_non_owned(&self) -> bool {
+        !self.non_owned.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_keys_for_test(keys_in: &[usize]) -> Arc<Self> {
+        let mut keys = crate::host::FastSet::default();
+        keys.extend(keys_in.iter().copied());
+        Arc::new(Self {
+            _shadows: Box::new([]),
+            keys,
+            uploaded: Box::new([]),
+            total_bytes: 0,
+            #[cfg(feature = "diagnostics")]
+            fed: Box::new([]),
+            #[cfg(feature = "diagnostics")]
+            plain: Box::new([]),
+            non_owned: Box::new([]),
+        })
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -1877,6 +1973,43 @@ impl Shadow {
         }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize, ask);
+    }
+
+    /// Batch version of [`Shadow::refresh`] for callers holding a cached
+    /// [`HeldCopyBatch`] on one command list (`State::heap_buffers`): holds
+    /// all owned copies with a single `Arc::clone` under one `list.deferred()`
+    /// lock and delegates open-lock / diagnostic handling cleanly; callers
+    /// iterate `batch.non_owned` separately for non-owned / unwatched spans.
+    pub(crate) fn refresh_batch(list: &HostList, batch: &Arc<HeldCopyBatch>, who: crate::askwhy::Who) {
+        let _zone = larp_tracy::zone_fine!("mirror: refresh batch asked");
+        if !batch.keys.is_empty() {
+            list.hold_copy_batch(batch);
+        }
+        for (object, address, asked, len) in &batch.uploaded {
+            if object.lock_open() && list.note_open_use(object) {
+                #[cfg(feature = "diagnostics")]
+                crate::bufobj::rings::used(
+                    object,
+                    *address,
+                    *asked,
+                    *len,
+                    crate::askwhy::Ask::sized(who, *asked).who_words(),
+                );
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (address, asked, len, who);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            if crate::heapfeed::check_on() {
+                for &(address, clamped) in &batch.fed {
+                    list.fed_read(address, clamped, crate::askwhy::Ask::sized(who, clamped));
+                }
+            }
+            for &(address, clamped) in &batch.plain {
+                crate::regions::kept(address as usize, clamped as usize);
+            }
+        }
     }
 
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether

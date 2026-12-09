@@ -1754,6 +1754,9 @@ struct Picks<T = crate::shadow::Shadow> {
     /// `spans`. Adding/removing a copy or moving an outer endpoint clears
     /// the cache immediately. A pass already using the old slice owns its own reference.
     published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    batch: Option<std::sync::Arc<crate::shadow::HeldCopyBatch>>,
+    batch_keys_dirty: bool,
+    batch_bounds_dirty: bool,
 }
 
 impl<T> Default for Picks<T> {
@@ -1767,9 +1770,15 @@ impl<T> Default for Picks<T> {
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
+            by_bucket: Default::default(),
+            large_watches: Default::default(),
+            seen_watches: Default::default(),
             spans: Default::default(),
             views: 0,
             published: None,
+            batch: None,
+            batch_keys_dirty: false,
+            batch_bounds_dirty: false,
         }
     }
 }
@@ -1972,14 +1981,18 @@ impl<T> Picks<T> {
                 if span.from.is_empty() {
                     self.spans.remove(&key);
                     self.published = None;
+                    self.batch = None;
+                    self.batch_keys_dirty = true;
                 } else {
                     if from_removed && *from == span.min_from {
                         span.min_from = *span.from.keys().next().unwrap();
                         self.published = None;
+                        self.batch_bounds_dirty = true;
                     }
                     if to_removed && *to == span.max_to {
                         span.max_to = *span.to.keys().next_back().unwrap();
                         self.published = None;
+                        self.batch_bounds_dirty = true;
                     }
                 }
                 self.views -= 1;
@@ -2014,10 +2027,12 @@ impl<T> Picks<T> {
                 if *from < span.min_from {
                     span.min_from = *from;
                     self.published = None;
+                    self.batch_bounds_dirty = true;
                 }
                 if *to > span.max_to {
                     span.max_to = *to;
                     self.published = None;
+                    self.batch_bounds_dirty = true;
                 }
             } else {
                 let mut from_map = std::collections::BTreeMap::new();
@@ -2029,6 +2044,7 @@ impl<T> Picks<T> {
                     Span { shadow: shadow.clone(), from: from_map, to: to_map, min_from: *from, max_to: *to },
                 );
                 self.published = None;
+                self.batch_keys_dirty = true;
             }
             self.views += 1;
         }
@@ -2092,6 +2108,21 @@ impl<T> Picks<T> {
             (Some(a), Some(b)) if (a.1, a.2) != (b.1, b.2) => Some(4),
             _ => None,
         }
+    }
+
+}
+
+impl Picks<crate::shadow::Shadow> {
+    fn published_batch(&mut self) -> std::sync::Arc<crate::shadow::HeldCopyBatch> {
+        let needs_bounds = self.batch_bounds_dirty
+            && (cfg!(feature = "diagnostics") || self.batch.as_ref().is_some_and(|b| b.has_non_owned()));
+        if self.batch.is_none() || self.batch_keys_dirty || needs_bounds {
+            let spans = self.published_spans();
+            self.batch = Some(crate::shadow::HeldCopyBatch::from_spans(&spans));
+            self.batch_keys_dirty = false;
+            self.batch_bounds_dirty = false;
+        }
+        self.batch.as_ref().unwrap().clone()
     }
 }
 
@@ -4390,25 +4421,23 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans = picks.published_spans();
+        let batch = picks.published_batch();
+        let copies_n = batch.count();
         // Refresh can defer work on the list. Let heap destruction acquire
         // HEAP_PICKS independently of that work.
         drop(kept);
-        // Memory that is not write-watched is copied whole by every refresh
-        // (and must be refreshed every frame so streamed geometry is never
-        // drawn from stale buffers). Each copy tracks its own monotonic
-        // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
-        // copy is refreshed at most once per strictly newer frame without
-        // keeping a map of past copy IDs.
-        for (shadow, from, to) in spans.iter() {
-            if shadow.unwatched() && !shadow.whole_due(frame) {
-                continue;
+        crate::shadow::Shadow::refresh_batch(list, &batch, Who::HeapViews);
+        if !batch.non_owned.is_empty() {
+            for (shadow, from, to) in &batch.non_owned {
+                if shadow.unwatched() && !shadow.whole_due(frame) {
+                    continue;
+                }
+                shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
             }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         drop(_pass);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[1].fetch_add(copies_n as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -4419,8 +4448,8 @@ impl State {
             tracing::debug!(
                 slots = slots.len(),
                 views,
-                copies = spans.len(),
-                mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
+                copies = copies_n,
+                mb = batch.total_bytes >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
             );
@@ -8903,7 +8932,7 @@ mod watch_bucket_tests {
 
     #[test]
     fn slots_meeting_dedups_multi_bucket_watch_across_multiple_changes() {
-        let mut picks = Picks::default();
+        let mut picks = Picks::<crate::shadow::Shadow>::default();
         // A 4 MiB watched range starting halfway into bucket 0 spans 5 buckets
         // (buckets 0..=4) while staying <= WATCH_LARGE.
         let watch = (512 << 10, (512 << 10) + WATCH_LARGE);
@@ -8928,5 +8957,20 @@ mod watch_bucket_tests {
         picks.slots_meeting(&changes, &mut got);
         assert_eq!(got.len(), 64);
         assert_eq!(picks.seen_watches.capacity(), cap_after_first);
+    }
+}
+
+#[cfg(test)]
+mod picks_batch_tests {
+    use super::Picks;
+
+    #[test]
+    fn picks_batch_flags_start_clean_and_published_batch_builds_empty() {
+        let mut picks = Picks::<crate::shadow::Shadow>::default();
+        assert!(picks.batch.is_none());
+        let batch = picks.published_batch();
+        assert_eq!(batch.count(), 0);
+        assert!(!picks.batch_keys_dirty);
+        assert!(!picks.batch_bounds_dirty);
     }
 }

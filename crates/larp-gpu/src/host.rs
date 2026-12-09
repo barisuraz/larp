@@ -4913,6 +4913,9 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// Whole batches of owned copies held on one list (`HostList::hold_copy_batch`),
+    /// avoiding thousands of per-frame map insertions.
+    held_batches: Vec<std::sync::Arc<crate::shadow::HeldCopyBatch>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -4991,6 +4994,7 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            held_batches,
             held,
             refreshed,
             textures,
@@ -5018,6 +5022,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        held_batches.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -5701,6 +5706,8 @@ struct Touch {
     /// Copies of memory the GPU owns and buffer objects the lists name
     /// (read or written: not told apart).
     held: FastSet<usize>,
+    /// Whole batches of owned copies held by the lists (`HostList::hold_copy_batch`).
+    held_batches: Vec<std::sync::Arc<crate::shadow::HeldCopyBatch>>,
     /// The host copies the compare in the card's memory reads.
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
@@ -5742,6 +5749,11 @@ impl Touch {
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
                 }
+                for batch in &deferred.held_batches {
+                    if !t.held_batches.iter().any(|b| Arc::ptr_eq(b, batch)) {
+                        t.held_batches.push(batch.clone());
+                    }
+                }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
@@ -5771,6 +5783,7 @@ impl Touch {
     /// Whether the submission names host copy `shadow` at all.
     fn names(&self, shadow: usize) -> bool {
         self.held.contains(&shadow)
+            || self.held_batches.iter().any(|b| b.keys.contains(&shadow))
             || self.reads.contains_key(&shadow)
             || self.writes.contains_key(&shadow)
             || self.steps.contains_key(&shadow)
@@ -5847,8 +5860,32 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
     }
-    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
+    s.held = a.held.iter().any(|k| b.names(*k))
+        || b.held.iter().any(|k| a.names(*k))
+        || held_batches_meet(a, b);
     s
+}
+
+/// Cross-check `held_batches` between `a` and `b` using an O(1) `Arc::ptr_eq`
+/// fast-path when both submissions share the same cached batch.
+fn held_batches_meet(a: &Touch, b: &Touch) -> bool {
+    for ba in &a.held_batches {
+        if b.held_batches
+            .iter()
+            .any(|bb| std::sync::Arc::ptr_eq(ba, bb) && !ba.keys.is_empty())
+        {
+            return true;
+        }
+        if ba.keys.iter().any(|k| b.names(*k)) {
+            return true;
+        }
+    }
+    for bb in &b.held_batches {
+        if bb.keys.iter().any(|k| a.names(*k)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The textures of submission `t` that the layer takes to a copy layout
@@ -9209,7 +9246,14 @@ impl Host {
                 for (_, t) in &live {
                     match (t, named.as_mut()) {
                         (Some(t), Some(n)) => n.extend(
-                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
+                            t.held
+                                .iter()
+                                .chain(t.held_batches.iter().flat_map(|b| b.keys.iter()))
+                                .chain(t.reads.keys())
+                                .chain(t.writes.keys())
+                                .chain(t.steps.keys())
+                                .chain(t.card.iter())
+                                .copied(),
                         ),
                         _ => named = None,
                     }
@@ -12675,6 +12719,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_batches.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -13375,10 +13420,37 @@ impl HostList {
         first
     }
 
+    /// Holds a cached [`HeldCopyBatch`] on this list with one `Arc::clone`
+    /// under one lock of `self.deferred()`.
+    pub(crate) fn hold_copy_batch(&self, batch: &std::sync::Arc<crate::shadow::HeldCopyBatch>) {
+        let added = {
+            let mut deferred = self.deferred();
+            if deferred.held_batches.iter().any(|b| std::sync::Arc::ptr_eq(b, batch)) {
+                false
+            } else {
+                deferred.held_batches.push(batch.clone());
+                true
+            }
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::descriptor::host::drawstat;
+            let n = batch.keys.len() as u64;
+            if n > 0 {
+                drawstat::add(if added { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, n);
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = added;
+    }
+
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let deferred = self.deferred();
+        deferred.copies_held.contains_key(&key)
+            || deferred.held_batches.iter().any(|b| b.keys.contains(&key))
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -13474,6 +13546,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_batches.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -19697,6 +19770,59 @@ pub(crate) mod pix_test_support {
         assert!(!host_list.skippable_after_steps());
 
         crate::query::reset(&host_list);
+        assert!(host_list.skippable_after_steps());
+    }
+
+    #[test]
+    fn touch_names_and_meet_handle_held_batches() {
+        use super::{Touch, meet};
+        use crate::shadow::HeldCopyBatch;
+
+        let shared = HeldCopyBatch::from_keys_for_test(&[0x1000, 0x2000]);
+        let overlap = HeldCopyBatch::from_keys_for_test(&[0x2000, 0x3000]);
+        let disjoint = HeldCopyBatch::from_keys_for_test(&[0x4000]);
+
+        let a = Touch { held_batches: vec![shared.clone()], ..Touch::default() };
+        assert!(a.names(0x1000));
+        assert!(a.names(0x2000));
+        assert!(!a.names(0x4000));
+
+        let b_same = Touch { held_batches: vec![shared.clone()], ..Touch::default() };
+        assert!(meet(&a, &b_same).held);
+
+        let b_overlap = Touch { held_batches: vec![overlap], ..Touch::default() };
+        assert!(meet(&a, &b_overlap).held);
+
+        let b_disjoint = Touch { held_batches: vec![disjoint], ..Touch::default() };
+        assert!(!meet(&a, &b_disjoint).held);
+
+        let mut b_held = Touch::default();
+        b_held.held.insert(0x1000);
+        assert!(meet(&a, &b_held).held);
+
+        let mut b_write = Touch::default();
+        b_write.writes.insert(0x2000, vec![(0, 64)]);
+        assert!(meet(&a, &b_write).held);
+    }
+
+    #[test]
+    fn host_list_hold_copy_batch_marks_non_empty_and_clears() {
+        use crate::shadow::HeldCopyBatch;
+
+        let (host_list, _log) = mock_host_list();
+        assert!(host_list.untouched());
+        assert!(host_list.skippable_after_steps());
+
+        let batch = HeldCopyBatch::from_keys_for_test(&[0x1234]);
+        host_list.hold_copy_batch(&batch);
+        host_list.hold_copy_batch(&batch);
+        assert_eq!(host_list.deferred().held_batches.len(), 1);
+        assert!(!host_list.untouched());
+        assert!(!host_list.skippable_after_steps());
+
+        host_list.clear();
+        assert!(host_list.deferred().held_batches.is_empty());
+        assert!(host_list.untouched());
         assert!(host_list.skippable_after_steps());
     }
 }
