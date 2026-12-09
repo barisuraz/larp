@@ -12476,12 +12476,21 @@ impl HostList {
     ) {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        if !self.twin_copy(depth, twin, sub, false) {
-            return;
+        let (colour_asked, plane_asked) = twin.asked();
+        if colour_asked {
+            if !self.twin_copy(depth, twin, sub, false) {
+                return;
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         }
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = plane_asked.then_some(twin.plane.as_ref()).flatten() else { return };
+        if !colour_asked {
+            self.holds_twin(twin);
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            crate::cardzones::own(self, "layer: depth textures and their twins");
+        }
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
@@ -13596,6 +13605,7 @@ impl HostList {
         if !had_deferred {
             return false;
         }
+        let has_planned = !PLANNED.with(|p| p.borrow().is_empty());
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -13629,10 +13639,14 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
-                        _ => None,
-                    }) {
+                    if let Some((source, dest, extra)) = if has_planned {
+                        PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    } {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
                         CARD_ORDER[0].fetch_add(1, Ordering::Relaxed);
                         CARD_ORDER[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -13702,8 +13716,9 @@ impl HostList {
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                    if has_planned {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
                             for (source, a, b) in pieces {
                                 if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
                                     {
@@ -13729,11 +13744,12 @@ impl HostList {
                                 }
                             }
                             CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                     batch.add(shadow, *address, *len, *ask);
                     continue;
                 }
