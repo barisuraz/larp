@@ -726,9 +726,11 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+const C_POST_COMPACTABLE: usize = 53;
+const C_POST_LEAN_SKIPPED: usize = 54;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 55;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -997,10 +999,12 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
+    refit_note(at, None);
 }
 
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
+    refit_note(at, None);
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
@@ -2673,6 +2677,7 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    let flags = if top && tl_refit_every().is_some() { flags | 0x1 } else { flags };
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -3205,9 +3210,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
     // (one taken by a structure skipped below stays unused).
+    let lean = lean_post_build();
     let post = {
         let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
-        (compactable > 0).then(|| post_build(compactable)).flatten()
+        let wanted =
+            jobs.iter().filter(|j| wants_post(j.flags & ALLOW_COMPACTION != 0, !j.posts.is_empty(), lean)).count() as u64;
+        C[C_POST_COMPACTABLE].fetch_add(compactable, Ordering::Relaxed);
+        C[C_POST_LEAN_SKIPPED].fetch_add(compactable - wanted, Ordering::Relaxed);
+        (wanted > 0).then(|| post_build(wanted)).flatten()
     };
     let mut slots = 0u32;
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
@@ -3235,8 +3245,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
                 .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+            let refit = job.top && (job.flags & 0x20 == 0) && tl_refit_every().is_some();
+            let refit_prev = if refit { refit_get(job.dest) } else { None };
+            let mut req_flags = job.flags;
+            if refit {
+                req_flags |= 0x1;
+                let every = tl_refit_every().unwrap_or(1);
+                if refit_plan(refit_prev, mapped.as_ref().map(|s| (s.0, s.1, s.4)), job.count, req_flags, every) {
+                    req_flags |= 0x20;
+                }
+            }
             let (flags, updating, fell_back) =
-                normalize_update_flags(job.flags, mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1));
+                normalize_update_flags(req_flags, mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1));
             if fell_back {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
             }
@@ -3347,7 +3367,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             };
             // Its compacted size's qword (omitted on Wine in-place updates; updates keep the
             // build's ALLOW_COMPACTION flag intact and fall back to the full build's slot).
-            let query_post_build = emit_post_build_query(compactable, updating, crate::host::on_wine());
+            let query_post_build = emit_post_build_query(wants_post(compactable, !job.posts.is_empty(), lean), updating, crate::host::on_wine());
             let slot = post.as_ref().filter(|_| query_post_build).map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
@@ -3383,6 +3403,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     updated,
                 },
             );
+            if refit {
+                refit_note(
+                    job.dest,
+                    if updating {
+                        refit_prev.map(|p| Refit { updates: p.updates + 1, ..p })
+                    } else {
+                        Some(Refit { count: job.count, flags: flags & !0x20, gpu, updates: 0 })
+                    },
+                );
+            }
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -3511,6 +3541,79 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Refit {
+    count: u32,
+    flags: u32,
+    gpu: u64,
+    updates: u32,
+}
+
+static REFITS: std::sync::Mutex<Option<std::collections::HashMap<u64, Refit>>> = std::sync::Mutex::new(None);
+
+fn refit_get(dest: u64) -> Option<Refit> {
+    REFITS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&dest).copied())
+}
+
+fn refit_note(dest: u64, refit: Option<Refit>) {
+    if tl_refit_every().is_none() {
+        return;
+    }
+    let mut m = REFITS.lock().unwrap_or_else(|e| e.into_inner());
+    let m = m.get_or_insert_with(std::collections::HashMap::new);
+    match refit {
+        Some(r) => {
+            m.insert(dest, r);
+        }
+        None => {
+            m.remove(&dest);
+        }
+    }
+}
+
+fn refit_plan(prev: Option<Refit>, mapped: Option<(bool, bool, u64)>, count: u32, flags: u32, every: u32) -> bool {
+    let (Some(p), Some((top, updatable, gpu))) = (prev, mapped) else {
+        return false;
+    };
+    top && updatable && gpu == p.gpu && p.count == count && p.flags == flags & !0x20 && p.updates + 1 < every
+}
+
+fn refit_on_from(value: Option<&str>, wine: bool) -> bool {
+    match value.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        _ => wine,
+    }
+}
+
+fn refit_every_from(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).map_or(8, |n| n.clamp(1, 1000))
+}
+
+fn tl_refit_every() -> Option<u32> {
+    static EVERY: OnceLock<Option<u32>> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let on = refit_on_from(std::env::var("LARP_RT_TL_REFIT").ok().as_deref(), crate::host::on_wine());
+        let every = refit_every_from(std::env::var("LARP_RT_TL_REFIT_EVERY").ok().as_deref());
+        if on {
+            tracing::info!(
+                every,
+                "host ray tracing: top levels refit (LARP_RT_TL_REFIT): updated in place while their description                  holds, a full build every {every}"
+            );
+        }
+        on.then_some(every)
+    })
+}
+
+fn wants_post(compactable: bool, asked: bool, lean: bool) -> bool {
+    compactable && (asked || !lean)
+}
+
+fn lean_post_build() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_RT_LEAN_POSTBUILD", "ray tracing post-build queries only where asked")
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -5012,7 +5115,8 @@ pub(crate) fn report(frames: f64) {
              before left another compacted size than its build's {:.2} (taken to be 0); copies of another mode {:.2}; the \
              title's asks for a compacted size {:.2}, given (copied into its readback) {:.2}, not given: structure \
              without ALLOW_COMPACTION {:.2}, no post-build buffer {:.2}, destination with no copy the title reads \
-             {:.2}, the rest (no host structure built) {:.2}; asks of another type {:.2}; dispatches of programs \
+             {:.2}, the rest (no host structure built) {:.2}; asks of another type {:.2}; builds with \
+             ALLOW_COMPACTION {:.2}, skipped not-asked (LARP_RT_LEAN_POSTBUILD) {:.2}; dispatches of programs \
              that walk the console's structures, which nothing builds: {}",
             per(C_CALL_BUILDS),
             per(C_CALL_REHYDRATES),
@@ -5034,6 +5138,8 @@ pub(crate) fn report(frames: f64) {
                 as f64
                 / frames,
             per(C_POST_OTHER_TYPE),
+            per(C_POST_COMPACTABLE),
+            per(C_POST_LEAN_SKIPPED),
             walks,
         );
     }

@@ -165,6 +165,52 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
     }
 }
 
+/// [`release_boxed`] for an object others name by its pointer after its
+/// end (`crate::resource`'s live and ended tables): at the last reference
+/// it is dropped as there, but its memory is held back
+/// ([`QUARANTINE`] frees later) so that no new object is made at its
+/// address while its end is remembered (`b3oi`: a stale pointer's hold
+/// took a reference to an unrelated object made at its address).
+pub(crate) fn release_boxed_quarantined<T>(this: This) -> u32 {
+    // SAFETY: `this` is the header of a boxed `T`.
+    let refs = &unsafe { &*this }.refs;
+    match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
+        Ok(1) => {
+            let addr = this as usize;
+            if PRIVATE_LEN.load(Ordering::Acquire) != 0 {
+                remove_private_data(addr);
+            }
+            if NAMED_LEN.load(Ordering::Acquire) != 0 {
+                remove_title_name(addr);
+            }
+            // SAFETY: last reference to a `Box<T>`, dropped in place;
+            // allocation freed after QUARANTINE subsequent releases.
+            unsafe { std::ptr::drop_in_place(this.cast_mut().cast::<T>()) };
+            quarantine(addr, std::alloc::Layout::new::<T>());
+            0
+        }
+        Ok(n) => n - 1,
+        Err(_) => 0,
+    }
+}
+
+const QUARANTINE: usize = 8192;
+
+static QUARANTINED: Mutex<std::collections::VecDeque<(usize, std::alloc::Layout)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+fn quarantine(at: usize, layout: std::alloc::Layout) {
+    let oldest = {
+        let mut q = QUARANTINED.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back((at, layout));
+        if q.len() > QUARANTINE { q.pop_front() } else { None }
+    };
+    if let Some((at, layout)) = oldest {
+        // SAFETY: box allocation of `layout`, dropped above, held only here.
+        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+    }
+}
+
 /// Private data of every object, by object address and id.
 static PRIVATE: Mutex<BTreeMap<(usize, Iid), Vec<u8>>> = Mutex::new(BTreeMap::new());
 static PRIVATE_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -581,5 +627,44 @@ mod tests {
             "set_name ({SET_ITERS} calls, names_on=false): UTF-16+String {alloc_ms:.2} ms -> fast-path {fast_ms:.2} ms ({:.1}x)",
             alloc_ms / fast_ms.max(0.001)
         );
+    }
+
+    #[test]
+    fn quarantine_drops_in_place_and_prevents_immediate_address_reuse() {
+        #[repr(C)]
+        struct Dummy {
+            head: Object,
+            dropped: std::sync::Arc<AtomicBool>,
+        }
+        impl Drop for Dummy {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        static TABLE: Table<1> = Table([std::ptr::null()]);
+
+        let dropped = std::sync::Arc::new(AtomicBool::new(false));
+        let old = Box::into_raw(Box::new(Dummy {
+            head: Object::new(&TABLE),
+            dropped: std::sync::Arc::clone(&dropped),
+        })) as This;
+        assert_eq!(add_ref(old), 1);
+        assert_eq!(release_boxed_quarantined::<Dummy>(old), 0);
+        assert!(dropped.load(Ordering::SeqCst), "object must drop in place on last release");
+
+        let mut new_boxes = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let b = Box::new(Dummy {
+                head: Object::new(&TABLE),
+                dropped: std::sync::Arc::new(AtomicBool::new(false)),
+            });
+            let ptr = Box::into_raw(b) as This;
+            assert_ne!(ptr, old, "quarantined address reused immediately");
+            new_boxes.push(ptr);
+        }
+        for ptr in new_boxes {
+            assert_eq!(add_ref(ptr), 1);
+            assert_eq!(release_boxed_quarantined::<Dummy>(ptr), 0);
+        }
     }
 }
